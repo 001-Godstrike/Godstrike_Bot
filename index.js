@@ -5266,7 +5266,7 @@ restoreSessionsFromMongo().catch((err) =>
 async function restoreSessionsFromMongo() {
     if (!process.env.MONGO_URI) return;
     const col = await getMongoAuthCollection();
-    const docs = await col.find({ _id: /:creds$/ }).toArray();
+    const docs = await col.find({ _id: new RegExp(":creds$") }).toArray();
     for (const doc of docs) {
         const number = String(doc._id).replace(/:creds$/, "");
         if (!/^\d+$/.test(number) || sessions[number]) continue;
