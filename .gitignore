@@ -3,3 +3,4 @@ sessions/
 cookies.txt
 .env
 *.log
+*.bak
