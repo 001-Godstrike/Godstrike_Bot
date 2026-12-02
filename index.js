@@ -623,6 +623,15 @@ class WA {
         });
 
         // Messages – completely open, with optional group disable
+        // =============== CONN_UPDATE_DEBUG_LOG ===============
+        this.sock.ev.on("connection.update", (update) => {
+            const { connection, lastDisconnect } = update || {};
+            const statusCode = lastDisconnect?.error?.output?.statusCode || lastDisconnect?.error?.code || null;
+            if (connection || statusCode) {
+                console.log("🔌 WA connection.update:", { connection, statusCode });
+            }
+        });
+
         this.sock.ev.on("messages.upsert", async ({ messages }) => {
             // =============== INCOMING_MSG_DEBUG_LOG ===============
             console.log("📩 Incoming WA msg:", messages?.[0]?.key?.remoteJid, "fromMe:", Boolean(messages?.[0]?.key?.fromMe), "id:", messages?.[0]?.key?.id);
