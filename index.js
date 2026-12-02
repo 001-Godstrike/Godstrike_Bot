@@ -635,6 +635,9 @@ class WA {
         this.sock.ev.on("messages.upsert", async ({ messages }) => {
             // =============== INCOMING_MSG_DEBUG_LOG ===============
             console.log("📩 Incoming WA msg:", messages?.[0]?.key?.remoteJid, "fromMe:", Boolean(messages?.[0]?.key?.fromMe), "id:", messages?.[0]?.key?.id);
+            // =============== MSG_FLOW_DEBUG_LOG ===============
+            const bodyPreview = messages?.[0]?.message?.conversation || messages?.[0]?.message?.extendedTextMessage?.text || Object.keys(messages?.[0]?.message || {})[0] || "";
+            console.log("🔎 WA msg preview:", { chat: messages?.[0]?.key?.remoteJid, participant: messages?.[0]?.key?.participant, preview: String(bodyPreview).slice(0, 60) });
             const msg = messages[0];
             if (!msg.message || msg.key.remoteJid === "status@broadcast") {
                 return;
