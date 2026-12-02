@@ -562,13 +562,39 @@ class WA {
         console.log("🗄️ Using MongoDB Atlas auth for session:", this.sessionId);
         const { version } = await fetchLatestBaileysVersion();
 
+        if (this._wsWatchdog) {
+            clearInterval(this._wsWatchdog);
+            this._wsWatchdog = null;
+        }
+        if (this.sock) {
+            try { this.sock.ev.removeAllListeners(); } catch {}
+            try { this.sock.ws?.close(); } catch {}
+        }
+
         this.sock = makeWASocket({
             browser: Browsers.ubuntu("Chrome"),
             version,
             auth: state,
             logger: pino({ level: "silent" }),
             printQRInTerminal: false,
+            keepAliveIntervalMs: 25000,
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000,
+            syncFullHistory: false,
         });
+
+        this._wsWatchdog = setInterval(() => {
+            const readyState = this.sock?.ws?.readyState;
+            if (this.connected && readyState !== undefined && readyState !== 1 && !this.reconnecting) {
+                console.log(`⚠️ Socket watchdog detected non-open WS (state=${readyState}) for ${this.sessionId}; reconnecting...`);
+                this.connected = false;
+                this.reconnecting = true;
+                setTimeout(() => {
+                    this.reconnecting = false;
+                    this.start().catch(console.error);
+                }, 2000);
+            }
+        }, 45000);
 
         this.sock.ev.on("creds.update", saveCreds);
 
@@ -633,18 +659,13 @@ class WA {
         });
 
         this.sock.ev.on("messages.upsert", async ({ messages }) => {
-            // =============== INCOMING_MSG_DEBUG_LOG ===============
-            console.log("📩 Incoming WA msg:", messages?.[0]?.key?.remoteJid, "fromMe:", Boolean(messages?.[0]?.key?.fromMe), "id:", messages?.[0]?.key?.id);
-            // =============== MSG_FLOW_DEBUG_LOG ===============
-            const bodyPreview = messages?.[0]?.message?.conversation || messages?.[0]?.message?.extendedTextMessage?.text || Object.keys(messages?.[0]?.message || {})[0] || "";
-            console.log("🔎 WA msg preview:", { chat: messages?.[0]?.key?.remoteJid, participant: messages?.[0]?.key?.participant, preview: String(bodyPreview).slice(0, 60) });
-            // =============== CMD_TRACE_DEBUG_LOG ===============
-            if (String(bodyPreview).trim().startsWith(".")) {
-                console.log("⚡ Dot-command detected:", String(bodyPreview).trim().slice(0, 80));
+          for (const msg of messages || []) {
+            if (!msg?.message || msg?.key?.remoteJid === "status@broadcast") {
+                continue;
             }
-            const msg = messages[0];
-            if (!msg.message || msg.key.remoteJid === "status@broadcast") {
-                return;
+            const bodyPreview = msg.message?.conversation || msg.message?.extendedTextMessage?.text || Object.keys(msg.message || {})[0] || "";
+            if (String(bodyPreview).trim().startsWith(".")) {
+                console.log("⚡ Dot-command:", { chat: msg.key.remoteJid, participant: msg.key.participant, fromMe: Boolean(msg.key.fromMe), cmd: String(bodyPreview).trim().slice(0, 80) });
             }
 
             const normalizedContent = normalizeMessageContent(msg.message);
@@ -1063,6 +1084,7 @@ class WA {
                 isSupremeOwner,
                 isBotOwner,
             );
+          }
         });
 
         return this.sock;
