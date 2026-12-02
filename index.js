@@ -624,6 +624,8 @@ class WA {
 
         // Messages – completely open, with optional group disable
         this.sock.ev.on("messages.upsert", async ({ messages }) => {
+            // =============== INCOMING_MSG_DEBUG_LOG ===============
+            console.log("📩 Incoming WA msg:", messages?.[0]?.key?.remoteJid, "fromMe:", Boolean(messages?.[0]?.key?.fromMe), "id:", messages?.[0]?.key?.id);
             const msg = messages[0];
             if (!msg.message || msg.key.remoteJid === "status@broadcast") {
                 return;
