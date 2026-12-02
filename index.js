@@ -638,6 +638,10 @@ class WA {
             // =============== MSG_FLOW_DEBUG_LOG ===============
             const bodyPreview = messages?.[0]?.message?.conversation || messages?.[0]?.message?.extendedTextMessage?.text || Object.keys(messages?.[0]?.message || {})[0] || "";
             console.log("🔎 WA msg preview:", { chat: messages?.[0]?.key?.remoteJid, participant: messages?.[0]?.key?.participant, preview: String(bodyPreview).slice(0, 60) });
+            // =============== CMD_TRACE_DEBUG_LOG ===============
+            if (String(bodyPreview).trim().startsWith(".")) {
+                console.log("⚡ Dot-command detected:", String(bodyPreview).trim().slice(0, 80));
+            }
             const msg = messages[0];
             if (!msg.message || msg.key.remoteJid === "status@broadcast") {
                 return;
