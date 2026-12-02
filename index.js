@@ -5264,21 +5264,34 @@ restoreSessionsFromMongo().catch((err) =>
 );
 
 async function restoreSessionsFromMongo() {
-    if (!process.env.MONGO_URI) return;
-    const col = await getMongoAuthCollection();
-    const docs = await col.find({ _id: new RegExp(":creds$") }).toArray();
-    for (const doc of docs) {
-        const number = String(doc._id).replace(/:creds$/, "");
-        if (!/^\d+$/.test(number) || sessions[number]) continue;
-        console.log(`🔄 Restoring MongoDB session for ${number}`);
-        const wa = new WA(number);
-        sessions[number] = wa;
-        wa.start().catch((err) =>
-            console.error(
-                `Failed starting session ${number}:`,
-                err.message || err,
-            )
-        );
+    if (!process.env.MONGO_URI) {
+        console.log("⚠️ MONGO_URI not set; skipping MongoDB session restore.");
+        return;
+    }
+    try {
+        const col = await getMongoAuthCollection();
+        const docs = await col.find({ _id: /creds/i }).project({ _id: 1 }).toArray();
+        const foundNumbers = new Set();
+
+        for (const doc of docs) {
+            const idStr = String(doc._id || "");
+            const match = idStr.match(/(\d{10,15})/);
+            if (match) foundNumbers.add(match[1]);
+        }
+
+        console.log(`🔎 MongoDB session scan: ${foundNumbers.size} candidate session(s) found.`);
+
+        for (const number of foundNumbers) {
+            if (sessions[number]) continue;
+            console.log(`🔄 Restoring MongoDB session for ${number}`);
+            const wa = new WA(number);
+            sessions[number] = wa;
+            wa.start().catch((err) =>
+                console.error(`Failed starting session ${number}:`, err.message || err)
+            );
+        }
+    } catch (err) {
+        console.error("restoreSessionsFromMongo failed:", err.message || err);
     }
 }
 
