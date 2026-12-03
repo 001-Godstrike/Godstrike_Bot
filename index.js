@@ -5461,7 +5461,7 @@ async function startTelegramWithRetry(retries = 5, delayMs = 5000) {
 const LECTURE_GROUP_JID = process.env.LECTURE_GROUP_JID || "";
 const LECTURE_SESSION_ID = process.env.LECTURE_SESSION_ID || "";
 const TIMETABLE_FILE = path.join(SESSION_DIR, "timetable.json");
-const REMINDER_OFFSETS_MINS = [1440, 120, 30, 10, 0];
+const REMINDER_OFFSETS_MINS = [24, 10, 0];
 const sentLectureReminders = new Set();
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 let _cachedLectureEntries = null;
