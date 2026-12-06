@@ -1,5 +1,10 @@
 require("dns").setServers(["8.8.8.8", "1.1.1.1"]);
-if (require("fs").existsSync(".env")) process.loadEnvFile(".env");
+if (
+    require("fs").existsSync(".env") &&
+    typeof process.loadEnvFile === "function"
+) {
+    process.loadEnvFile(".env");
+}
 const http = require("http");
 http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -137,6 +142,11 @@ if (process.env.FFMPEG_PATH) {
 
 const { writeFile, unlink, rm } = require("fs/promises");
 const { execFile } = require("child_process");
+const {
+    DEFAULT_TERMS: ANTIBULLY_DEFAULT_TERMS,
+    detectFoulLanguage,
+    normalizeForWordList,
+} = require("./profanityDict");
 
 // Load .env without external dependencies (Node 20.12+ or fallback parser)
 function loadEnvFile(envPath = path.join(__dirname, ".env")) {
@@ -422,6 +432,7 @@ class WA {
         this.ratelimitData = {};
         this.botMessageKeys = {};
         this.mediaCache = {};
+        this._mongoSaveQueue = {};
         // Add these two lines:
         this.messageLog = {}; // Stores all messages per chat
         this.messageLogFile = path.join(
@@ -456,7 +467,7 @@ class WA {
                 ownerLid: null,
                 privateMode: false,
             };
-            this.saveConfig();
+            this.saveConfig(false);
         }
         this.prefix = this.config.prefix || DEFAULT_PREFIX;
         const gsPath = path.join(
@@ -479,34 +490,325 @@ class WA {
         this.loadMessageLog(); // ← ADD THIS LINE
     }
 
-    saveConfig() {
+    persistSettingToMongo(kind, data) {
+        if (!process.env.MONGO_URI) return Promise.resolve();
+        const serialized = JSON.stringify(data ?? {});
+        const key = `${this.sessionId}:${kind}`;
+        const prev = this._mongoSaveQueue[kind] || Promise.resolve();
+        const next = prev
+            .catch(() => {})
+            .then(async () => {
+                const db = await getMongoBotDb();
+                await db.collection("bot_settings").updateOne(
+                    { _id: key },
+                    {
+                        $set: {
+                            _id: key,
+                            sessionId: String(this.sessionId),
+                            kind,
+                            value: serialized,
+                            updatedAt: new Date(),
+                        },
+                    },
+                    { upsert: true },
+                );
+            })
+            .catch((err) => {
+                console.error(`Mongo ${kind} save error:`, err.message || err);
+            });
+        this._mongoSaveQueue[kind] = next;
+        return next;
+    }
+
+    async syncSettingsFromMongo() {
+        if (!process.env.MONGO_URI) return;
+        try {
+            const db = await getMongoBotDb();
+            const col = db.collection("bot_settings");
+            const kinds = [
+                {
+                    kind: "config",
+                    file: "config.json",
+                    getLocal: () => this.config,
+                    apply: (parsed) => {
+                        if (
+                            parsed &&
+                            typeof parsed === "object" &&
+                            !Array.isArray(parsed)
+                        ) {
+                            this.config = { ...this.config, ...parsed };
+                            if (this.config.ownerNumber !== undefined) {
+                                this.ownerNumber = this.config.ownerNumber;
+                            }
+                            if (this.config.ownerLid !== undefined) {
+                                this.ownerLid = this.config.ownerLid;
+                            }
+                            if (this.config.privateMode !== undefined) {
+                                this.privateMode = this.config.privateMode;
+                            }
+                            this.prefix = this.config.prefix || DEFAULT_PREFIX;
+                        }
+                    },
+                    hasLocalData: () =>
+                        Boolean(
+                            this.config &&
+                                (this.ownerNumber ||
+                                    this.ownerLid ||
+                                    this.privateMode ||
+                                    (this.config.ownerName &&
+                                        this.config.ownerName !==
+                                            DEFAULT_OWNER_NAME) ||
+                                    (this.config.botName &&
+                                        this.config.botName !==
+                                            DEFAULT_BOT_NAME) ||
+                                    (this.config.prefix &&
+                                        this.config.prefix !== DEFAULT_PREFIX)),
+                        ),
+                },
+                {
+                    kind: "groupSettings",
+                    file: "groupSettings.json",
+                    getLocal: () => this.groupSettings,
+                    apply: (parsed) => {
+                        if (
+                            parsed &&
+                            typeof parsed === "object" &&
+                            !Array.isArray(parsed)
+                        ) {
+                            this.groupSettings = parsed;
+                        }
+                    },
+                    hasLocalData: () =>
+                        Object.keys(this.groupSettings || {}).length > 0,
+                },
+                {
+                    kind: "userNotes",
+                    file: "userNotes.json",
+                    getLocal: () => this.userNotes,
+                    apply: (parsed) => {
+                        if (
+                            parsed &&
+                            typeof parsed === "object" &&
+                            !Array.isArray(parsed)
+                        ) {
+                            this.userNotes = parsed;
+                        }
+                    },
+                    hasLocalData: () =>
+                        Object.keys(this.userNotes || {}).length > 0,
+                },
+            ];
+
+            for (const item of kinds) {
+                const key = `${this.sessionId}:${item.kind}`;
+                const doc = await col.findOne({ _id: key });
+                const localPath = path.join(
+                    SESSION_DIR,
+                    this.sessionId,
+                    item.file,
+                );
+                if (doc && typeof doc.value === "string") {
+                    try {
+                        const parsed = JSON.parse(doc.value);
+                        item.apply(parsed);
+                        fs.mkdirSync(path.dirname(localPath), {
+                            recursive: true,
+                        });
+                        fs.writeFileSync(
+                            localPath,
+                            JSON.stringify(item.getLocal(), null, 2),
+                        );
+                    } catch (parseErr) {
+                        console.error(
+                            `Mongo ${item.kind} parse error:`,
+                            parseErr.message || parseErr,
+                        );
+                    }
+                } else if (item.hasLocalData()) {
+                    await this.persistSettingToMongo(
+                        item.kind,
+                        item.getLocal(),
+                    );
+                }
+            }
+            console.log(
+                "🗄️ Synced bot settings from MongoDB for session:",
+                this.sessionId,
+            );
+        } catch (err) {
+            console.error(
+                "Mongo settings sync error, using local fallback:",
+                err.message || err,
+            );
+        }
+    }
+
+    saveConfig(syncMongo = true) {
         const configPath = path.join(
             SESSION_DIR,
             this.sessionId,
             "config.json",
         );
+        fs.mkdirSync(path.dirname(configPath), { recursive: true });
         this.config.ownerNumber = this.ownerNumber;
         this.config.ownerLid = this.ownerLid;
         this.config.privateMode = this.privateMode;
         fs.writeFileSync(configPath, JSON.stringify(this.config, null, 2));
+        if (syncMongo) {
+            this.persistSettingToMongo("config", this.config);
+        }
     }
 
-    saveGroupSettings() {
+    saveGroupSettings(syncMongo = true) {
         const gsPath = path.join(
             SESSION_DIR,
             this.sessionId,
             "groupSettings.json",
         );
+        fs.mkdirSync(path.dirname(gsPath), { recursive: true });
         fs.writeFileSync(gsPath, JSON.stringify(this.groupSettings, null, 2));
+        if (syncMongo) {
+            this.persistSettingToMongo("groupSettings", this.groupSettings);
+        }
     }
 
-    saveUserNotes() {
+    async handleAntibullyViolation({
+        jid,
+        msg,
+        sender,
+        senderClean,
+        bullyCheckText,
+        isSupremeOwner,
+        isBotOwner,
+    }) {
+        let isSenderGroupAdmin = false;
+        let botIsAdmin = false;
+        let removeTarget = sender;
+        try {
+            const groupMeta = await this.sock.groupMetadata(jid);
+            const senderAlt = msg.key.participantAlt;
+            const senderParticipant = groupMeta.participants.find((p) =>
+                matchesParticipant(p, sender, senderAlt)
+            );
+            if (senderParticipant?.id) {
+                removeTarget = senderParticipant.id;
+            }
+            const botParticipant = groupMeta.participants.find((p) =>
+                matchesParticipant(
+                    p,
+                    this.sock.user?.id,
+                    this.sock.user?.lid,
+                    this.sessionId,
+                )
+            );
+            isSenderGroupAdmin = isParticipantAdmin(senderParticipant);
+            botIsAdmin = isParticipantAdmin(botParticipant);
+        } catch (err) {
+            console.error("Antibully metadata check failed:", err.message);
+        }
+
+        const isAdminOrOwner =
+            isSenderGroupAdmin || isSupremeOwner || isBotOwner;
+        const trimmedLower = bullyCheckText.trim().toLowerCase();
+        const prefixLower = String(this.prefix || DEFAULT_PREFIX).toLowerCase();
+        if (
+            isAdminOrOwner &&
+            trimmedLower.startsWith(prefixLower) &&
+            trimmedLower.slice(prefixLower.length).trim().startsWith(
+                "antibully",
+            )
+        ) {
+            return false;
+        }
+
+        // Delete offending message before sending the warning
+        try {
+            await this.sock.sendMessage(jid, { delete: msg.key });
+        } catch (err) {
+            console.error("Antibully delete failed:", err.message);
+        }
+
+        if (!this.groupSettings[jid]) this.groupSettings[jid] = {};
+        if (!this.groupSettings[jid].antibullyWarns) {
+            this.groupSettings[jid].antibullyWarns = {};
+        }
+        const warnCount =
+            (this.groupSettings[jid].antibullyWarns[senderClean] || 0) + 1;
+        this.groupSettings[jid].antibullyWarns[senderClean] = warnCount;
+        this.saveGroupSettings();
+
+        // Group admins and bot owners are warned only and never removed
+        if (isAdminOrOwner) {
+            try {
+                await this.sock.sendMessage(jid, {
+                    text: `⚠️ @${senderClean}, foul/abusive language is not allowed here. (Admin warning #${warnCount} — admins are warned only).`,
+                    mentions: [sender],
+                });
+            } catch {}
+            return true;
+        }
+
+        if (warnCount < 3) {
+            try {
+                await this.sock.sendMessage(jid, {
+                    text: `⚠️ Warning ${warnCount}/3 for @${senderClean}: Foul or abusive language is prohibited in this group. On your 3rd warning, you will be removed.`,
+                    mentions: [sender],
+                });
+            } catch {}
+            return true;
+        }
+
+        // 3rd warning reached: clear counter, notify, and remove member
+        delete this.groupSettings[jid].antibullyWarns[senderClean];
+        this.saveGroupSettings();
+
+        try {
+            await this.sock.sendMessage(jid, {
+                text: `🚫 @${senderClean} has reached 3/3 warnings for foul/abusive language and is being removed from the group.`,
+                mentions: [sender],
+            });
+        } catch {}
+
+        if (botIsAdmin) {
+            try {
+                await this.sock.groupParticipantsUpdate(
+                    jid,
+                    [removeTarget],
+                    "remove",
+                );
+            } catch (err) {
+                console.error("Antibully remove failed:", err.message);
+                try {
+                    await this.sock.sendMessage(jid, {
+                        text: `❌ Could not remove @${senderClean}: ${
+                            err.message || "permission error"
+                        }.`,
+                        mentions: [sender],
+                    });
+                } catch {}
+            }
+        } else {
+            try {
+                await this.sock.sendMessage(jid, {
+                    text: `❌ Could not remove @${senderClean} because the bot is not an admin.`,
+                    mentions: [sender],
+                });
+            } catch {}
+        }
+        return true;
+    }
+
+    saveUserNotes(syncMongo = true) {
         const notesPath = path.join(
             SESSION_DIR,
             this.sessionId,
             "userNotes.json",
         );
+        fs.mkdirSync(path.dirname(notesPath), { recursive: true });
         fs.writeFileSync(notesPath, JSON.stringify(this.userNotes, null, 2));
+        if (syncMongo) {
+            this.persistSettingToMongo("userNotes", this.userNotes);
+        }
     }
 
     generateClaimCode() {
@@ -547,6 +849,7 @@ class WA {
         if (!process.env.MONGO_URI) {
             throw new Error("MONGO_URI is missing in .env");
         }
+        await this.syncSettingsFromMongo();
         const sessionDirForData = path.join(
             SESSION_DIR,
             String(this.sessionId),
@@ -941,6 +1244,39 @@ class WA {
                 }
             }
 
+            // ---------- ANTIBULLY / PROFANITY MONITOR ----------
+            if (isGroup && !msg.key.fromMe) {
+                const settings = this.groupSettings[jid] || {};
+                if (settings.antibully) {
+                    const bullyCheckText = (
+                        msg.message?.conversation ||
+                        msg.message?.extendedTextMessage?.text ||
+                        msg.message?.imageMessage?.caption ||
+                        msg.message?.videoMessage?.caption ||
+                        msg.message?.documentMessage?.caption ||
+                        ""
+                    ).trim();
+                    if (bullyCheckText) {
+                        const match = detectFoulLanguage(bullyCheckText, {
+                            extraWords: settings.antibullyWords,
+                            ignoredWords: settings.antibullyIgnored,
+                        });
+                        if (match.matched) {
+                            const handled = await this.handleAntibullyViolation({
+                                jid,
+                                msg,
+                                sender,
+                                senderClean,
+                                bullyCheckText,
+                                isSupremeOwner,
+                                isBotOwner,
+                            });
+                            if (handled) continue;
+                        }
+                    }
+                }
+            }
+
             // Global blacklist check
             if (isGroup) {
                 const gblPath = path.join(SESSION_DIR, "global_blacklist.json");
@@ -1315,6 +1651,7 @@ async function handleCommand(
 ┃.welcome on/off - Toggle welcome
 ┃.goodbye on/off - Toggle goodbye
 ┃.antilink on/off - Block group links
+┃.antibully on/off - Anti foul/bully
 ┃.antispam on/off - Anti spam
 ┃.antibot on/off - Anti bot
 ┃.chatbot on/off - AI chat in group
@@ -4678,6 +5015,145 @@ Breakdown of still failed:
                         waInstance.saveGroupSettings();
                         return reply("🔗 Antilink OFF.");
                     } else return reply("Usage: .antilink on/off");
+                }
+
+            case "antibully":
+                if (!isGroup) return reply("Group only.");
+                if (!isAdmin) return reply("Admin only.");
+                {
+                    if (!groupSettings[jid]) groupSettings[jid] = {};
+                    const gSet = groupSettings[jid];
+                    const subParts = text.trim().split(/\s+/);
+                    const sub = (subParts[0] || "").toLowerCase();
+                    const rest = text.trim().slice(sub.length).trim();
+
+                    if (sub === "on") {
+                        gSet.antibully = true;
+                        waInstance.saveGroupSettings();
+                        return reply(
+                            "🛡️ Antibully ON. Foul/abusive messages will be deleted and offenders warned (removed on 3rd warning).",
+                        );
+                    }
+                    if (sub === "off") {
+                        gSet.antibully = false;
+                        waInstance.saveGroupSettings();
+                        return reply("🛡️ Antibully OFF.");
+                    }
+                    if (sub === "status") {
+                        const customCount = (gSet.antibullyWords || []).length;
+                        const ignoredCount = (gSet.antibullyIgnored || []).length;
+                        const warnedCount = Object.keys(gSet.antibullyWarns || {}).length;
+                        return reply(
+                            `🛡️ *Antibully Status*\n` +
+                            `• Enabled: ${gSet.antibully ? "ON" : "OFF"}\n` +
+                            `• Built-in dictionary: ${ANTIBULLY_DEFAULT_TERMS.length} terms\n` +
+                            `• Custom words: ${customCount}\n` +
+                            `• Ignored built-in words: ${ignoredCount}\n` +
+                            `• Warned members tracked: ${warnedCount}`,
+                        );
+                    }
+                    if (sub === "addword") {
+                        if (!rest) {
+                            return reply("Usage: .antibully addword <word1, word2, ...>");
+                        }
+                        if (!gSet.antibullyWords) gSet.antibullyWords = [];
+                        if (!gSet.antibullyIgnored) gSet.antibullyIgnored = [];
+                        const inputs = rest.split(",").map(normalizeForWordList).filter(Boolean);
+                        const added = [];
+                        for (const w of inputs) {
+                            gSet.antibullyIgnored = gSet.antibullyIgnored.filter((x) => x !== w);
+                            if (!gSet.antibullyWords.includes(w)) {
+                                gSet.antibullyWords.push(w);
+                                added.push(w);
+                            }
+                        }
+                        waInstance.saveGroupSettings();
+                        return reply(
+                            added.length
+                                ? `✅ Added to antibully filter: ${added.join(", ")}`
+                                : "ℹ️ Those words are already in the custom list.",
+                        );
+                    }
+                    if (sub === "delword") {
+                        if (!rest) {
+                            return reply("Usage: .antibully delword <word1, word2, ...>");
+                        }
+                        if (!gSet.antibullyWords) gSet.antibullyWords = [];
+                        if (!gSet.antibullyIgnored) gSet.antibullyIgnored = [];
+                        const inputs = rest.split(",").map(normalizeForWordList).filter(Boolean);
+                        const removed = [];
+                        for (const w of inputs) {
+                            const wasCustom = gSet.antibullyWords.includes(w);
+                            gSet.antibullyWords = gSet.antibullyWords.filter((x) => x !== w);
+                            const isBuiltIn = ANTIBULLY_DEFAULT_TERMS.includes(w);
+                            if (isBuiltIn && !gSet.antibullyIgnored.includes(w)) {
+                                gSet.antibullyIgnored.push(w);
+                                removed.push(w);
+                            } else if (wasCustom) {
+                                removed.push(w);
+                            }
+                        }
+                        waInstance.saveGroupSettings();
+                        return reply(
+                            removed.length
+                                ? `🗑️ Removed/ignored in antibully filter: ${removed.join(", ")}`
+                                : "ℹ️ No matching word found to remove.",
+                        );
+                    }
+                    if (sub === "listwords") {
+                        const custom = gSet.antibullyWords || [];
+                        const ignored = gSet.antibullyIgnored || [];
+                        return reply(
+                            `📚 *Antibully Words*\n` +
+                            `• Built-in terms: ${ANTIBULLY_DEFAULT_TERMS.length}\n` +
+                            `• Custom added (${custom.length}): ${custom.length ? custom.join(", ") : "none"}\n` +
+                            `• Ignored built-in (${ignored.length}): ${ignored.length ? ignored.join(", ") : "none"}`,
+                        );
+                    }
+                    if (sub === "reset") {
+                        const target = mentionedJid;
+                        if (!target) {
+                            return reply("Tag or reply to a member: .antibully reset @user");
+                        }
+                        const tClean = cleanNumber(target);
+                        if (gSet.antibullyWarns && gSet.antibullyWarns[tClean]) {
+                            delete gSet.antibullyWarns[tClean];
+                            waInstance.saveGroupSettings();
+                        }
+                        return sock.sendMessage(jid, {
+                            text: `✅ Antibully warnings reset for @${tClean}.`,
+                            mentions: [target],
+                        }, { quoted: msg });
+                    }
+                    if (sub === "warns") {
+                        const warnsMap = gSet.antibullyWarns || {};
+                        if (mentionedJid) {
+                            const tClean = cleanNumber(mentionedJid);
+                            const count = warnsMap[tClean] || 0;
+                            return sock.sendMessage(jid, {
+                                text: `⚠️ @${tClean} has ${count}/3 antibully warning(s).`,
+                                mentions: [mentionedJid],
+                            }, { quoted: msg });
+                        }
+                        const entries = Object.entries(warnsMap);
+                        if (!entries.length) {
+                            return reply("✅ No members currently have antibully warnings in this group.");
+                        }
+                        const list = entries
+                            .map(([num, cnt]) => `• ${num}: ${cnt}/3`)
+                            .join("\n");
+                        return reply(`⚠️ *Antibully Warnings*\n${list}`);
+                    }
+                    return reply(
+                        "Usage:\n" +
+                        "• .antibully on/off\n" +
+                        "• .antibully status\n" +
+                        "• .antibully addword <word>\n" +
+                        "• .antibully delword <word>\n" +
+                        "• .antibully listwords\n" +
+                        "• .antibully warns [@user]\n" +
+                        "• .antibully reset @user",
+                    );
                 }
 
             case "welcome":
