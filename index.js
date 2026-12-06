@@ -15,6 +15,7 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     DisconnectReason,
     jidDecode,
     downloadMediaMessage,
@@ -433,6 +434,7 @@ class WA {
         this.botMessageKeys = {};
         this.mediaCache = {};
         this._mongoSaveQueue = {};
+        this._reconnectAttempts = 0;
         // Add these two lines:
         this.messageLog = {}; // Stores all messages per chat
         this.messageLogFile = path.join(
@@ -863,7 +865,19 @@ class WA {
         }
         const { state, saveCreds } = await useMongoAuthState(this.sessionId);
         console.log("🗄️ Using MongoDB Atlas auth for session:", this.sessionId);
-        const { version } = await fetchLatestBaileysVersion();
+        let versionInfo = typeof fetchLatestWaWebVersion === "function"
+            ? await fetchLatestWaWebVersion()
+            : null;
+        if (!versionInfo?.isLatest) {
+            const fallbackInfo = await fetchLatestBaileysVersion();
+            if (!versionInfo?.version || fallbackInfo?.isLatest) {
+                versionInfo = fallbackInfo;
+            }
+        }
+        const version = versionInfo.version;
+        console.log(
+            `🌐 WA Web version: ${version.join(".")} (latest=${Boolean(versionInfo.isLatest)})`,
+        );
 
         if (this._wsWatchdog) {
             clearInterval(this._wsWatchdog);
@@ -906,22 +920,35 @@ class WA {
             if (connection === "open") {
                 this.connected = true;
                 this.reconnecting = false;
+                this._reconnectAttempts = 0;
                 console.log(`✅ Session ${this.sessionId} connected`);
             }
             if (connection === "close") {
                 this.connected = false;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const reasonMsg = lastDisconnect?.error?.message || "unknown";
                 const shouldReconnect =
-                    statusCode !== DisconnectReason.loggedOut;
+                    statusCode !== DisconnectReason.loggedOut &&
+                    statusCode !== DisconnectReason.connectionReplaced;
                 if (shouldReconnect && !this.reconnecting) {
                     this.reconnecting = true;
+                    this._reconnectAttempts =
+                        (this._reconnectAttempts || 0) + 1;
+                    const delayMs = Math.min(
+                        3000 * Math.pow(2, Math.min(this._reconnectAttempts - 1, 4)),
+                        60000,
+                    );
                     console.log(
-                        `♻️ Reconnecting session ${this.sessionId} in 3s...`,
+                        `♻️ Reconnecting session ${this.sessionId} in ${Math.round(delayMs / 1000)}s (statusCode=${statusCode ?? "null"}, reason=${reasonMsg})...`,
                     );
                     setTimeout(() => {
                         this.reconnecting = false;
                         this.start().catch(console.error);
-                    }, 3000);
+                    }, delayMs);
+                } else if (!shouldReconnect) {
+                    console.log(
+                        `🛑 Session ${this.sessionId} closed without reconnect (statusCode=${statusCode}, reason=${reasonMsg}).`,
+                    );
                 }
             }
         });
