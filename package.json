@@ -18,6 +18,9 @@
   },
   "name": "godstrike_bot",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=20.12.0"
+  },
   "description": "",
   "main": "index.js",
   "scripts": {
