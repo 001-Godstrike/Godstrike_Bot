@@ -674,12 +674,6 @@ class WA {
         const isSupremeOwner = Boolean(SUPREME_OWNER) && senderClean === SUPREME_OWNER;
         const isBotOwner = senderClean === this.ownerNumber || (this.ownerLid && senderClean === this.ownerLid);
 
-        // Private mode
-        if (this.privateMode && !isSupremeOwner && !isBotOwner) {
-            const cmdStart = rawBody.startsWith(this.prefix) ? rawBody.slice(this.prefix.length).trim().toLowerCase() : "";
-            if (!(cmdStart.startsWith("claim") || cmdStart.startsWith("generatecode"))) return;
-        }
-
         // In-group enforcement
         if (isGroup && !msg.key.fromMe) {
             const now = Date.now();
@@ -723,14 +717,17 @@ class WA {
             }
         }
 
-        // Group disabled
+
+        // Global blacklist
         if (isGroup) {
-            const settings = this.groupSettings[jid] || {};
-            if (settings.disabled) {
-                const cmdStart = rawBody.startsWith(this.prefix) ? rawBody.slice(this.prefix.length).trim().toLowerCase() : "";
-                if (!(cmdStart.startsWith("bot on") || cmdStart.startsWith("claim") || cmdStart.startsWith("generatecode"))) return;
+            const gblPath = path.join(SESSION_DIR, "global_blacklist.json");
+            const gbl = readJsonSafe(gblPath, []);
+            if (Array.isArray(gbl) && gbl.includes(senderClean)) {
+                try { await this.sock.groupParticipantsUpdate(jid, [sender], "remove"); } catch {}
+                return;
             }
         }
+
 
         // Antilink
         if (isGroup) {
@@ -740,6 +737,7 @@ class WA {
                 return;
             }
         }
+
 
         // Antibully
         if (isGroup && !msg.key.fromMe) {
@@ -753,15 +751,23 @@ class WA {
             }
         }
 
-        // Global blacklist
+
+        // Private mode
+        if (this.privateMode && !isSupremeOwner && !isBotOwner) {
+            const cmdStart = rawBody.startsWith(this.prefix) ? rawBody.slice(this.prefix.length).trim().toLowerCase() : "";
+            if (!(cmdStart.startsWith("claim") || cmdStart.startsWith("generatecode"))) return;
+        }
+
+
+        // Group disabled
         if (isGroup) {
-            const gblPath = path.join(SESSION_DIR, "global_blacklist.json");
-            const gbl = readJsonSafe(gblPath, []);
-            if (Array.isArray(gbl) && gbl.includes(senderClean)) {
-                try { await this.sock.groupParticipantsUpdate(jid, [sender], "remove"); } catch {}
-                return;
+            const settings = this.groupSettings[jid] || {};
+            if (settings.disabled) {
+                const cmdStart = rawBody.startsWith(this.prefix) ? rawBody.slice(this.prefix.length).trim().toLowerCase() : "";
+                if (!(cmdStart.startsWith("bot on") || cmdStart.startsWith("claim") || cmdStart.startsWith("generatecode"))) return;
             }
         }
+
 
         // AFK clear + notify
         if (!msg.key.fromMe) {
